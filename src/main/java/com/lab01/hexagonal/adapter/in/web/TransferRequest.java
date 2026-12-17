@@ -1,4 +1,4 @@
-package com.lab01.hexagonal.domain.adapter.in.web;
+package com.lab01.hexagonal.adapter.in.web;
 
 import java.math.BigDecimal;
 

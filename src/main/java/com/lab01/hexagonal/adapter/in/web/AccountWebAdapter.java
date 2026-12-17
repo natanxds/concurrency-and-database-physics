@@ -1,4 +1,4 @@
-package com.lab01.hexagonal.domain.adapter.in.web;
+package com.lab01.hexagonal.adapter.in.web;
 
 import com.lab01.hexagonal.domain.port.in.TransferMoneyUseCase;
 import lombok.RequiredArgsConstructor;

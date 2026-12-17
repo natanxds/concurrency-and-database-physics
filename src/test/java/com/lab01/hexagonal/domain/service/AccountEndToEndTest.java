@@ -2,8 +2,8 @@ package com.lab01.hexagonal.domain.service;
 
 
 import com.lab01.hexagonal.domain.port.in.TransferMoneyUseCase;
-import com.lab01.hexagonal.domain.port.out.persistence.AccountJpaEntity;
-import com.lab01.hexagonal.domain.port.out.persistence.SpringDataAccountRepository;
+import com.lab01.hexagonal.adapter.out.persistence.AccountJpaEntity;
+import com.lab01.hexagonal.adapter.out.persistence.SpringDataAccountRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;

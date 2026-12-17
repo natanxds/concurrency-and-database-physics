@@ -1,4 +1,4 @@
-package com.lab01.hexagonal.domain.port.out.persistence;
+package com.lab01.hexagonal.adapter.out.persistence;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 
