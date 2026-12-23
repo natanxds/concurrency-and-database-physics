@@ -8,10 +8,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
-import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
 @Service
@@ -23,57 +23,87 @@ public class AccountCacheService {
     private final ObjectMapper objectMapper;
 
     private static final String CACHE_PREFIX = "account:";
-    private static final Duration TTL = Duration.ofMinutes(5); // TTL de segurança
+    private static final String LOCK_PREFIX = "lock:account:";
+    private static final String NULL_SENTINEL = "@@NULL@@"; // Valor sentinela contra Cache Penetration
 
-    // -------------------------------------------------------------
-    // LEITURA COM CACHE-ASIDE (Get -> Miss -> DB -> Populate)
-    // -------------------------------------------------------------
-    public Account getAccountWithCacheAside(Long accountId) {
+    private static final long BASE_TTL_SECONDS = 300; // 5 minutos
+    private static final long NULL_TTL_SECONDS = 30;  // 30 segundos para chaves inexistentes
+
+    // ---------------------------------------------------------------------
+    // Leitura Blindada: Protegida contra Penetration, Avalanche e Stampede
+    // ---------------------------------------------------------------------
+    public Optional<Account> getAccountResilient(Long accountId) {
         String key = CACHE_PREFIX + accountId;
 
-        // 1. Tenta buscar no Redis (Cache Hit?)
-        String cachedJson = redisTemplate.opsForValue().get(key);
-        if (cachedJson != null) {
-            log.info(">>> [CACHE HIT] Retornando conta {} direto da memória RAM do Redis!", accountId);
-            try {
-                return objectMapper.readValue(cachedJson, Account.class);
-            } catch (JsonProcessingException e) {
-                log.error("Erro ao desserializar cache, fazendo fallback para banco...", e);
+        // 1. Tenta buscar no Redis
+        String cachedValue = redisTemplate.opsForValue().get(key);
+
+        if (cachedValue != null) {
+            // MITIGAÇÃO 1: CACHE PENETRATION (Detecta o nulo sentinela em 1ms)
+            if (NULL_SENTINEL.equals(cachedValue)) {
+                log.info(">>> [CACHE HIT - PENETRATION SHIELD] Conta {} confirmada como inexistente no cache!", accountId);
+                return Optional.empty();
             }
+            log.info(">>> [CACHE HIT] Retornando conta {} direto da memória do Redis!", accountId);
+            return deserialize(cachedValue);
         }
 
-        // 2. Cache Miss: Busca no PostgreSQL
-        log.warn(">>> [CACHE MISS] Buscando conta {} no disco do PostgreSQL...", accountId);
-        Account account = accountRepository.findById(accountId)
-                .orElseThrow(() -> new IllegalArgumentException("Conta não encontrada"));
+        // MITIGAÇÃO 2: CACHE STAMPEDE / THUNDERING HERD (Mutex Lock com SETNX)
+        String lockKey = LOCK_PREFIX + accountId;
+        // Tenta adquirir o lock por 5 segundos usando SETNX (setIfAbsent)
+        Boolean lockAcquired = redisTemplate.opsForValue().setIfAbsent(lockKey, "LOCKED", Duration.ofSeconds(5));
 
-        // 3. Popula o Redis com TTL de segurança (SETEX)
-        try {
-            String json = objectMapper.writeValueAsString(account);
-            redisTemplate.opsForValue().set(key, json, TTL);
-            log.info(">>> [CACHE POPULATE] Chave {} salva no Redis com TTL de 5 minutos.", key);
-        } catch (JsonProcessingException e) {
-            log.error("Erro ao serializar conta para o Redis", e);
+        if (Boolean.TRUE.equals(lockAcquired)) {
+            try {
+                // Apenas a thread vencedora vai ao PostgreSQL
+                log.warn(">>> [MUTEX ACQUIRED] Thread vencedora buscando conta {} no PostgreSQL...", accountId);
+                Optional<Account> accountOpt = accountRepository.findById(accountId);
+
+                if (accountOpt.isPresent()) {
+                    // MITIGAÇÃO 3: CACHE AVALANCHE (TTL com Jitter aleatório)
+                    Duration staggeredTtl = calculateTtlWithJitter();
+                    String json = objectMapper.writeValueAsString(accountOpt.get());
+                    redisTemplate.opsForValue().set(key, json, staggeredTtl);
+                    log.info(">>> [CACHE POPULATE] Conta {} salva no Redis com TTL de {} segundos.", accountId, staggeredTtl.getSeconds());
+                } else {
+                    // MITIGAÇÃO 1: Grava o sentinela com TTL curto contra ataques de IDs falsos
+                    redisTemplate.opsForValue().set(key, NULL_SENTINEL, Duration.ofSeconds(NULL_TTL_SECONDS));
+                    log.warn(">>> [PENETRATION DEFENSE] Gravando sentinela NULL no Redis para ID inexistente {}", accountId);
+                }
+
+                return accountOpt;
+            } catch (Exception e) {
+                log.error("Erro ao buscar no banco ou serializar", e);
+                return Optional.empty();
+            } finally {
+                // Libera o lock distribuído
+                redisTemplate.delete(lockKey);
+            }
+        } else {
+            // As outras threads que perderam o lock esperam 50ms e tentam ler do cache novamente
+            log.info(">>> [MUTEX WAITING] Outra thread já está repovoando o cache da conta {}. Aguardando...", accountId);
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            // Retenta a leitura (agora o cache já deve estar povoado pela thread vencedora)
+            return getAccountResilient(accountId);
         }
-
-        return account;
     }
 
-    // -------------------------------------------------------------
-    // ESCRITA COM EVICTION (Grava no banco e DELETA o cache)
-    // -------------------------------------------------------------
-    @Transactional
-    public void updateBalanceWithEviction(Long accountId, BigDecimal newBalance) {
-        log.info("Atualizando saldo no PostgreSQL...");
-        Account account = accountRepository.findById(accountId)
-                .orElseThrow(() -> new IllegalArgumentException("Conta não encontrada"));
+    // Calcula TTL Base + Jitter aleatório entre 0 e 60 segundos contra Avalanche
+    private Duration calculateTtlWithJitter() {
+        long jitter = ThreadLocalRandom.current().nextLong(0, 60);
+        return Duration.ofSeconds(BASE_TTL_SECONDS + jitter);
+    }
 
-        account.setBalance(newBalance);
-        accountRepository.save(account);
-
-        // REGRA DE OURO: EVICT (Deleta a chave para evitar Race Condition)
-        String key = CACHE_PREFIX + accountId;
-        Boolean deleted = redisTemplate.delete(key);
-        log.info(">>> [CACHE EVICT] Chave {} deletada do Redis com sucesso: {}", key, deleted);
+    private Optional<Account> deserialize(String json) {
+        try {
+            return Optional.of(objectMapper.readValue(json, Account.class));
+        } catch (JsonProcessingException e) {
+            log.error("Erro de desserialização", e);
+            return Optional.empty();
+        }
     }
 }
